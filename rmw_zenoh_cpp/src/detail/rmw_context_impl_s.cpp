@@ -14,6 +14,7 @@
 
 #include "rmw_context_impl_s.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,14 +26,18 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
+#include <zenoh.hxx>
+
+#include "buffer_backend_context.hpp"
+#include "buffer_backend_loader.hpp"
 #include "graph_cache.hpp"
 #include "guard_condition.hpp"
 #include "identifier.hpp"
 #include "logging_macros.hpp"
 #include "rmw_node_data.hpp"
 #include "zenoh_config.hpp"
-#include "zenoh_router_check.hpp"
 
 #include "rcpputils/scope_exit.hpp"
 #include "rmw/error_handling.h"
@@ -42,216 +47,82 @@
 // TODO(clalancette): Make this configurable, or get it from the configuration
 #define SHM_BUFFER_SIZE_MB 10
 
-// This global mapping of raw Data pointers to Data shared pointers allows graph_sub_data_handler()
-// to lookup the pointer, and gain a reference to a shared_ptr if it exists.
-// This guarantees that the Data object will not be destroyed while we are using it.
-static std::mutex data_to_data_shared_ptr_map_mutex;
-static std::unordered_map<rmw_context_impl_s::Data *,
-  std::shared_ptr<rmw_context_impl_s::Data>> data_to_data_shared_ptr_map;
+// Zenoh config key for SHM transport optimization enabled
+// When SHM is enabled, rmw_zenoh will use the same SHM segment
+// than created for transport_optimization. Hence, it must be enabled.
+static const char * CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED =
+  "transport/shared_memory/transport_optimization/enabled";
 
-static void graph_sub_data_handler(z_loaned_sample_t * sample, void * data);
+// Zenoh config key for SHM pool size
+static const char * CONFIG_KEY_SHM_POOL_SIZE =
+  "transport/shared_memory/transport_optimization/pool_size";
+
+// Zenoh config key for SHM threshold size
+static const char * CONFIG_KEY_SHM_THRESHOLD_SIZE =
+  "transport/shared_memory/transport_optimization/message_size_threshold";
+
 
 // Bundle all class members into a data struct which can be passed as a
 // weak ptr to various threads for thread-safe access without capturing
 // "this" ptr by reference.
-class rmw_context_impl_s::Data final
+class rmw_context_impl_s::Data final : public std::enable_shared_from_this<Data>
 {
 public:
-  // Constructor.
-  Data(
+  // Make a shared_ptr of Data.
+  static std::shared_ptr<Data> make(
     std::size_t domain_id,
     const std::string & enclave)
-  : domain_id_(std::move(domain_id)),
-    enclave_(std::move(enclave)),
-    is_shutdown_(false),
-    next_entity_id_(0),
-    nodes_({})
   {
-    // Initialize the zenoh configuration.
-    z_owned_config_t config;
-    rmw_ret_t ret;
-    if ((ret =
-      rmw_zenoh_cpp::get_z_config(
-        rmw_zenoh_cpp::ConfigurableEntity::Session,
-        &config)) != RMW_RET_OK)
-    {
-      throw std::runtime_error("Error configuring Zenoh session.");
-    }
-
-#ifndef _MSC_VER
-    // Check if shm is enabled.
-    z_owned_string_t shm_enabled;
-    zc_config_get_from_str(z_loan(config), Z_CONFIG_SHARED_MEMORY_KEY, &shm_enabled);
-    auto always_free_shm_enabled = rcpputils::make_scope_exit(
-      [&shm_enabled]() {
-        z_drop(z_move(shm_enabled));
-      });
-#endif
-
-    // Initialize the zenoh session.
-    z_owned_session_t raw_session;
-    if (z_open(&raw_session, z_move(config), NULL) != Z_OK) {
-      RMW_SET_ERROR_MSG("Error setting up zenoh session.");
-      throw std::runtime_error("Error setting up zenoh session.");
-    }
-    if (session_ != nullptr) {
-      session_.reset();
-    }
-    session_ = std::make_shared<rmw_zenoh_cpp::ZenohSession>(raw_session);
-    auto close_session = rcpputils::make_scope_exit(
-      [&raw_session]() {
-        z_close(z_loan_mut(raw_session), NULL);
-      });
-
-    // Verify if the zenoh router is running if configured.
-    const std::optional<uint64_t> configured_connection_attempts =
-      rmw_zenoh_cpp::zenoh_router_check_attempts();
-    if (configured_connection_attempts.has_value()) {
-      uint64_t connection_attempts = 0;
-      constexpr std::chrono::milliseconds sleep_time(1000);
-      constexpr int64_t ticks_between_print(std::chrono::milliseconds(1000) / sleep_time);
-      while ((ret = rmw_zenoh_cpp::zenoh_router_check(session_->loan())) != RMW_RET_OK) {
-        if ((connection_attempts % ticks_between_print) == 0) {
-          RMW_ZENOH_LOG_WARN_NAMED(
-            "rmw_zenoh_cpp",
-            "Unable to connect to a Zenoh router. "
-            "Have you started a router with `ros2 run rmw_zenoh_cpp rmw_zenohd`?");
-        }
-        if (++connection_attempts >= configured_connection_attempts.value()) {
-          break;
-        }
-        std::this_thread::sleep_for(sleep_time);
-      }
-    }
-
-    // Initialize the graph cache.
-    const z_id_t zid = z_info_zid(session_->loan());
-    graph_cache_ = std::make_shared<rmw_zenoh_cpp::GraphCache>(zid);
-    // Setup liveliness subscriptions for discovery.
-    std::string liveliness_str = rmw_zenoh_cpp::liveliness::subscription_token(domain_id);
-
-    // Query router/liveliness participants to get graph information before the session was started.
-    // We create a blocking channel that is unbounded, ie. `bound` = 0, to receive
-    // replies for the z_liveliness_get() call. This is necessary as if the `bound`
-    // is too low, the channel may starve the zenoh executor of its threads which
-    // would lead to deadlocks when trying to receive replies and block the
-    // execution here.
-    // The blocking channel will return when the sender end is closed which is
-    // the moment the query finishes.
-    // The non-blocking fifo exists only for the use case where we don't want to
-    // block the thread between responses (including the request termination response).
-    // In general, unless we want to cooperatively schedule other tasks on the same
-    // thread as reading the fifo, the blocking fifo will be more appropriate as
-    // the code will be simpler, and if we're just going to spin over the non-blocking
-    // reads until we obtain responses, we'll just be hogging CPU time by convincing
-    // the OS that we're doing actual work when it could instead park the thread.
-    z_owned_fifo_handler_reply_t handler;
-    z_owned_closure_reply_t closure;
-    z_fifo_channel_reply_new(&closure, &handler, SIZE_MAX - 1);
-
-    z_view_keyexpr_t keyexpr;
-    z_view_keyexpr_from_str(&keyexpr, liveliness_str.c_str());
-    z_liveliness_get(
-      session_->loan(), z_loan(keyexpr),
-      z_move(closure), NULL);
-    z_owned_reply_t reply;
-    while (z_recv(z_loan(handler), &reply) == Z_OK) {
-      if (z_reply_is_ok(z_loan(reply))) {
-        const z_loaned_sample_t * sample = z_reply_ok(z_loan(reply));
-        z_view_string_t keystr;
-        z_keyexpr_as_view_string(z_sample_keyexpr(sample), &keystr);
-        std::string liveliness_str(z_string_data(z_loan(keystr)), z_string_len(z_loan(keystr)));
-        // Ignore tokens from the same session to avoid race conditions from this
-        // query and the liveliness subscription.
-        graph_cache_->parse_put(std::move(liveliness_str), true);
-      } else {
-        RMW_ZENOH_LOG_DEBUG_NAMED(
-          "rmw_zenoh_cpp", "[rmw_context_impl_s] z_call received an invalid reply.\n");
-      }
-      z_drop(z_move(reply));
-    }
-    z_drop(z_move(handler));
-
-    // Initialize the shm manager if shared_memory is enabled in the config.
-    shm_provider_ = std::nullopt;
-#ifndef _MSC_VER
-    if (strncmp(
-        z_string_data(z_loan(shm_enabled)),
-        "true",
-        z_string_len(z_loan(shm_enabled))) == 0)
-    {
-      // TODO(yuyuan): determine the default alignment of SHM
-      z_alloc_alignment_t alignment = {5};
-      z_owned_memory_layout_t layout;
-      z_memory_layout_new(&layout, SHM_BUFFER_SIZE_MB * 1024 * 1024, alignment);
-
-      z_owned_shm_provider_t provider;
-      if (z_posix_shm_provider_new(&provider, z_loan(layout)) != Z_OK) {
-        RMW_ZENOH_LOG_ERROR_NAMED("rmw_zenoh_cpp", "Unable to create an SHM provider.");
-        throw std::runtime_error("Unable to create an SHM provider.");
-      }
-      shm_provider_ = provider;
-    }
-    auto free_shm_provider = rcpputils::make_scope_exit(
-      [this]() {
-        if (shm_provider_.has_value()) {
-          z_drop(z_move(shm_provider_.value()));
-        }
-      });
-#endif
-    graph_guard_condition_ = std::make_unique<rmw_guard_condition_t>();
-    graph_guard_condition_->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
-    graph_guard_condition_->data = &guard_condition_data_;
-
-    // Setup the liveliness subscriber to receives updates from the ROS graph
-    // and update the graph cache.
-    z_liveliness_subscriber_options_t sub_options;
-    z_liveliness_subscriber_options_default(&sub_options);
-    z_owned_closure_sample_t callback;
-    z_closure(&callback, graph_sub_data_handler, nullptr, this);
-    z_view_keyexpr_t liveliness_ke;
-    z_view_keyexpr_from_str(&liveliness_ke, liveliness_str.c_str());
-    if (z_liveliness_declare_subscriber(
-        session_->loan(),
-        &graph_subscriber_, z_loan(liveliness_ke),
-        z_move(callback), &sub_options) != Z_OK)
-    {
-      RMW_SET_ERROR_MSG("unable to create zenoh subscription");
-      throw std::runtime_error("Unable to subscribe to ROS graph updates.");
-    }
-    auto undeclare_z_sub = rcpputils::make_scope_exit(
-      [this]() {
-        z_undeclare_subscriber(z_move(this->graph_subscriber_));
-      });
-
-    close_session.cancel();
-#ifndef _MSC_VER
-    free_shm_provider.cancel();
-#endif
-    undeclare_z_sub.cancel();
+    auto data = std::shared_ptr<Data>(new Data(domain_id, enclave));
+    data->init();
+    return data;
   }
 
   // Shutdown the Zenoh session.
   rmw_ret_t shutdown()
   {
+    rmw_ret_t ret = RMW_RET_OK;
+    bool expected = false;
+    if (!is_shutdown_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+      std::memory_order_relaxed))
     {
-      std::lock_guard<std::recursive_mutex> lock(mutex_);
-      rmw_ret_t ret = RMW_RET_OK;
-      if (is_shutdown_) {
-        return ret;
-      }
-
-      z_undeclare_subscriber(z_move(graph_subscriber_));
-      if (shm_provider_.has_value()) {
-        z_drop(z_move(shm_provider_.value()));
-      }
-      is_shutdown_ = true;
-
-      // We specifically do *not* hold the mutex_ while tearing down the session; this allows us
-      // to avoid an AB/BA deadlock if shutdown is racing with graph_sub_data_handler().
+      return ret;
     }
 
-    // Drop the shared session.
+    zenoh::ZResult result;
+    // no synchronization is needed here since undeclare will block
+    // until inflight callbacks are finished
+    std::move(graph_subscriber_).value().undeclare(&result);
+    if (result != Z_OK) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to undeclare the liveliness token");
+      return RMW_RET_ERROR;
+    }
+
+    if (buffer_backend_context_) {
+      rmw_zenoh_cpp::shutdown_buffer_backends(*buffer_backend_context_);
+    }
+
+    // Explicitly close the session before releasing our shared_ptr reference.
+    // This calls wait_callbacks() internally (since zenoh commit e5db0ce), which waits
+    // for all in-flight callbacks to finish. We call close() here while node-level entities
+    // (subscriptions, publishers, etc.) are still alive — at shutdown time, the spin loop
+    // has already exited so there are no active callbacks, and wait_callbacks() returns
+    // immediately. The session is then marked as closed, so when the shared_ptr refcount
+    // eventually reaches zero (after rcl destroys each handle in the normal teardown order),
+    // the session destructor finds is_closed()==true and skips the blocking close() call.
+    // Pass a ZResult so that a failed close (for example, a timeout) does not throw a
+    // zenoh::ZException out of rmw_shutdown(). Zenoh marks the session closed before the
+    // part that can time out, and we drop our reference below, so the shutdown has still
+    // happened and we return RMW_RET_OK; otherwise rcl would not invalidate the context.
+    session_->close(zenoh::Session::SessionCloseOptions::create_default(), &result);
+    if (result != Z_OK) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Failed to close the Zenoh session (it may have timed out); dropping it anyway.");
+    }
+
     session_.reset();
 
     return RMW_RET_OK;
@@ -259,50 +130,52 @@ public:
 
   std::string enclave() const
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return enclave_;
   }
 
-  std::shared_ptr<rmw_zenoh_cpp::ZenohSession> session() const
+  const std::shared_ptr<zenoh::Session> session() const
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return session_;
   }
 
-  std::optional<z_owned_shm_provider_t> & shm_provider()
+  const std::shared_ptr<rmw_zenoh_cpp::ShmContext> shm() const
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return shm_provider_;
+    return shm_;
   }
 
   rmw_guard_condition_t * graph_guard_condition()
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return graph_guard_condition_.get();
   }
 
   std::size_t get_next_entity_id()
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return next_entity_id_++;
+    return next_entity_id_.fetch_add(1, std::memory_order_relaxed);
   }
 
   bool is_shutdown() const
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return is_shutdown_;
+    return is_shutdown_.load(std::memory_order_acquire);
   }
 
   bool session_is_valid() const
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return !z_session_is_closed(session_->loan());
+    return !session_->is_closed();
   }
 
   std::shared_ptr<rmw_zenoh_cpp::GraphCache> graph_cache()
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return graph_cache_;
+  }
+
+  std::shared_ptr<rmw_zenoh_cpp::BufferPool> serialization_buffer_pool()
+  {
+    return serialization_buffer_pool_;
+  }
+
+  rmw_zenoh_cpp::BufferBackendContext * buffer_backend_context()
+  {
+    return buffer_backend_context_.get();
   }
 
   bool create_node_data(
@@ -310,14 +183,14 @@ public:
     const std::string & ns,
     const std::string & node_name)
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (nodes_.count(node) > 0) {
       // Node already exists.
       return false;
     }
 
     // Check that the Zenoh session is still valid.
-    if (z_session_is_closed(session_->loan())) {
+    if (!session_is_valid()) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
         "Unable to create NodeData as Zenoh session is invalid.");
@@ -327,7 +200,7 @@ public:
     auto node_data = rmw_zenoh_cpp::NodeData::make(
       node,
       this->get_next_entity_id(),
-      session_->loan(),
+      session(),
       domain_id_,
       ns,
       node_name,
@@ -347,7 +220,7 @@ public:
 
   std::shared_ptr<rmw_zenoh_cpp::NodeData> get_node_data(const rmw_node_t * const node)
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     auto node_it = nodes_.find(node);
     if (node_it == nodes_.end()) {
       return nullptr;
@@ -357,21 +230,17 @@ public:
 
   void delete_node_data(const rmw_node_t * const node)
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     nodes_.erase(node);
   }
 
-  void update_graph_cache(z_sample_kind_t sample_kind, const std::string & keystr)
+  void update_graph_cache(const zenoh::Sample & sample_kind, const std::string & keystr)
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (is_shutdown_) {
-      return;
-    }
-    switch (sample_kind) {
-      case z_sample_kind_t::Z_SAMPLE_KIND_PUT:
+    switch (sample_kind.get_kind()) {
+      case zenoh::SampleKind::Z_SAMPLE_KIND_PUT:
         graph_cache_->parse_put(keystr);
         break;
-      case z_sample_kind_t::Z_SAMPLE_KIND_DELETE:
+      case zenoh::SampleKind::Z_SAMPLE_KIND_DELETE:
         graph_cache_->parse_del(keystr);
         break;
       default:
@@ -383,7 +252,7 @@ public:
     if (RMW_RET_OK != rmw_ret) {
       RMW_ZENOH_LOG_WARN_NAMED(
         "rmw_zenoh_cpp",
-        "[graph_sub_data_handler] Unable to trigger graph guard condition."
+        "[update_graph_cache] Unable to trigger graph guard condition."
       );
     }
   }
@@ -397,74 +266,353 @@ public:
   }
 
 private:
+  // Private Constructor, to force the use of the make() method which returns a shared_ptr.
+  Data(
+    std::size_t domain_id,
+    const std::string & enclave)
+  : domain_id_(domain_id),
+    enclave_(enclave),
+    is_shutdown_(false),
+    next_entity_id_(0),
+    nodes_({}),
+    liveliness_keyexpr_(rmw_zenoh_cpp::liveliness::subscription_token(domain_id))
+  {
+    // Initialize the zenoh configuration.
+    std::optional<zenoh::Config> config = rmw_zenoh_cpp::get_z_config(
+      rmw_zenoh_cpp::ConfigurableEntity::Session);
+
+    if (!config.has_value()) {
+      throw std::runtime_error("Error configuring Zenoh session.");
+    }
+
+    // Insert or replace some Config parameters based on environment variables.
+    {
+      // Handle SHM allocation size.
+      if (const auto shm_alloc_size = rmw_zenoh_cpp::zenoh_shm_alloc_size() ) {
+        RMW_ZENOH_LOG_INFO_NAMED(
+            "rmw_zenoh_cpp",
+            "ZENOH_SHM_ALLOC_SIZE=%d overriding the configuration key '%s'.",
+            shm_alloc_size.value(), CONFIG_KEY_SHM_POOL_SIZE);
+        config.value().insert_json5(
+          CONFIG_KEY_SHM_POOL_SIZE,
+          std::to_string(shm_alloc_size.value()));
+      }
+
+      // Handle SHM message size threshold.
+      if (const auto shm_threshold = rmw_zenoh_cpp::zenoh_shm_message_size_threshold() ) {
+        RMW_ZENOH_LOG_INFO_NAMED(
+            "rmw_zenoh_cpp",
+            "ZENOH_SHM_MESSAGE_SIZE_THRESHOLD=%d overriding the configuration key '%s'.",
+            shm_threshold.value(), CONFIG_KEY_SHM_THRESHOLD_SIZE);
+        config.value().insert_json5(
+          CONFIG_KEY_SHM_THRESHOLD_SIZE,
+          std::to_string(shm_threshold.value()));
+      }
+    }
+
+    zenoh::ZResult result;
+
+    // Get shm configuration.
+    bool shm_enabled = false;
+    std::size_t shm_pool_size = 0;
+    std::size_t msgsize_threshold = 512;
+    {
+      // Check is transport/shared_memory/enabled == true in Zenoh config
+      std::string shm_enabled_val = config.value().get(Z_CONFIG_SHARED_MEMORY_KEY, &result);
+      if (result == Z_OK) {
+        shm_enabled = shm_enabled_val == "true" ? true : false;
+      } else {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Not able to get %s from the config file",
+          Z_CONFIG_SHARED_MEMORY_KEY);
+      }
+
+      // Check if transport/shared_memory/transport_optimization/enabled == true in Zenoh config
+      // When SHM is enabled, rmw_zenoh will use the same SHM segment than created for
+      // transport_optimization. Hence, we force transport_optimization to be enabled.
+      if (shm_enabled) {
+        std::string transport_optim_enabled_val =
+          config.value().get(CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED, &result);
+        if (result == Z_OK) {
+          if (transport_optim_enabled_val != "true") {
+            RMW_ZENOH_LOG_INFO_NAMED(
+                "rmw_zenoh_cpp",
+                "SHM is enabled but transport_optimization is not while required "
+                "- overwritting '%s: true' in config.",
+                CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED);
+            config.value().insert_json5(
+              CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED,
+              "true");
+          }
+        } else {
+          RMW_ZENOH_LOG_ERROR_NAMED(
+            "rmw_zenoh_cpp",
+            "Not able to get %s from the config file",
+            CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED);
+        }
+      }
+
+      std::string shm_size_threshold_val = config.value().get(
+        CONFIG_KEY_SHM_THRESHOLD_SIZE,
+        &result);
+      if (result == Z_OK) {
+        try {
+          msgsize_threshold = std::stoull(shm_size_threshold_val);
+        } catch (const std::invalid_argument & e) {
+          RMW_ZENOH_LOG_ERROR_NAMED(
+            "rmw_zenoh_cpp",
+            "Not able to get %s from the config file: invalid argument: %s",
+            CONFIG_KEY_SHM_THRESHOLD_SIZE,
+            e.what()
+          );
+        } catch (const std::out_of_range & e) {
+          RMW_ZENOH_LOG_ERROR_NAMED(
+            "rmw_zenoh_cpp",
+            "Not able to get %s from the config file: out of range: %s",
+            CONFIG_KEY_SHM_THRESHOLD_SIZE,
+            e.what()
+          );
+        }
+      } else {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Not able to get %s from the config file",
+          CONFIG_KEY_SHM_THRESHOLD_SIZE);
+      }
+
+      std::string shm_pool_size_val = config.value().get(
+        CONFIG_KEY_SHM_POOL_SIZE,
+        &result);
+      if (result == Z_OK) {
+        try {
+          shm_pool_size = std::stoull(shm_pool_size_val);
+        } catch (const std::invalid_argument & e) {
+          RMW_ZENOH_LOG_ERROR_NAMED(
+            "rmw_zenoh_cpp",
+            "Not able to get %s from the config file: invalid argument: %s",
+            CONFIG_KEY_SHM_POOL_SIZE,
+            e.what()
+          );
+        } catch (const std::out_of_range & e) {
+          RMW_ZENOH_LOG_ERROR_NAMED(
+            "rmw_zenoh_cpp",
+            "Not able to get %s from the config file: out of range: %s",
+            CONFIG_KEY_SHM_POOL_SIZE,
+            e.what()
+          );
+        }
+      } else {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Not able to get %s from the config file",
+          CONFIG_KEY_SHM_POOL_SIZE);
+      }
+    }
+
+    // Initialize the zenoh session.
+    session_ = std::make_shared<zenoh::Session>(
+      std::move(config.value()),
+      zenoh::Session::SessionOptions::create_default(),
+      &result);
+    if (result != Z_OK) {
+      throw std::runtime_error("Error setting up zenoh session. ");
+    }
+
+    // Verify if the zenoh router is running if configured.
+    const std::optional<uint64_t> configured_connection_attempts =
+      rmw_zenoh_cpp::zenoh_router_check_attempts();
+    if (configured_connection_attempts.has_value()) {
+      uint64_t connection_attempts = 0;
+      // Retry until the connection is successful.
+      constexpr std::chrono::milliseconds sleep_time(1000);
+      constexpr int64_t ticks_between_print(std::chrono::milliseconds(1000) / sleep_time);
+      do {
+        zenoh::ZResult result;
+        const auto zids = this->session_->get_routers_z_id(&result);
+        if (result == Z_OK && !zids.empty()) {
+          break;
+        }
+        if ((connection_attempts % ticks_between_print) == 0) {
+          RMW_ZENOH_LOG_WARN_NAMED(
+            "rmw_zenoh_cpp",
+            "Unable to connect to a Zenoh router. "
+            "Have you started a router with `ros2 run rmw_zenoh_cpp rmw_zenohd`?");
+        }
+        if (++connection_attempts >= configured_connection_attempts.value()) {
+          RMW_ZENOH_LOG_WARN_NAMED(
+            "rmw_zenoh_cpp",
+            "Unable to connect to a Zenoh router after %zu attempt(s). "
+            "Please ensure that a Zenoh router is running and can be reached. "
+            "You may increase the number of attempts to check for a router by "
+            "setting the ZENOH_ROUTER_CHECK_ATTEMPTS environment variable. "
+            "Proceeding with initialization but other peers will not discover "
+            "or receive data from peers in this session until a router is started.",
+            configured_connection_attempts.value());
+          break;
+        }
+        std::this_thread::sleep_for(sleep_time);
+      } while(connection_attempts < configured_connection_attempts.value());
+    }
+
+    // Initialize the graph cache.
+    graph_cache_ =
+      std::make_shared<rmw_zenoh_cpp::GraphCache>(this->session_->get_zid());
+    // Setup liveliness subscriptions for discovery.
+    // Query router/liveliness participants to get graph information before the session was started.
+    // We create a blocking channel that is unbounded, ie. `bound` = 0, to receive
+    // replies for the z_liveliness_get() call. This is necessary as if the `bound`
+    // is too low, the channel may starve the zenoh executor of its threads which
+    // would lead to deadlocks when trying to receive replies and block the
+    // execution here.
+    // The blocking channel will return when the sender end is closed which is
+    // the moment the query finishes.
+    // The non-blocking fifo exists only for the use case where we don't want to
+    // block the thread between responses (including the request termination response).
+    // In general, unless we want to cooperatively schedule other tasks on the same
+    // thread as reading the fifo, the blocking fifo will be more appropriate as
+    // the code will be simpler, and if we're just going to spin over the non-blocking
+    // reads until we obtain responses, we'll just be hogging CPU time by convincing
+    // the OS that we're doing actual work when it could instead park the thread.
+
+    // Intuitively use a FIFO channel rather than building it up with a closure and a
+    // handler to FIFO channel
+    zenoh::Session::GetOptions options = zenoh::Session::GetOptions::create_default();
+    options.target = zenoh::QueryTarget::Z_QUERY_TARGET_ALL;
+    options.payload = "";
+
+    auto replies = session_->liveliness_get(
+      liveliness_keyexpr_,
+      zenoh::channels::FifoChannel(SIZE_MAX - 1),
+      zenoh::Session::LivelinessGetOptions::create_default(),
+      &result);
+
+    if (result != Z_OK) {
+      throw std::runtime_error("Error getting liveliness. ");
+    }
+
+    for (auto res = replies.recv(); std::holds_alternative<zenoh::Reply>(res);
+      res = replies.recv())
+    {
+      const zenoh::Reply & reply = std::get<zenoh::Reply>(res);
+      if (reply.is_ok()) {
+        const auto & sample = reply.get_ok();
+        graph_cache_->parse_put(std::string(sample.get_keyexpr().as_string_view()), true);
+      } else {
+        RMW_ZENOH_LOG_DEBUG_NAMED(
+          "rmw_zenoh_cpp", "[rmw_context_impl_s] z_call received an invalid reply.\n");
+      }
+    }
+
+    // Initialize the shm subsystem if shared_memory is enabled in the config
+    if (shm_enabled) {
+      RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp",
+        "SHM is enabled - allocated size: %d - msg size threshold: %d",
+        shm_pool_size,
+        msgsize_threshold);
+
+      shm_ = std::make_shared<rmw_zenoh_cpp::ShmContext>(
+          msgsize_threshold
+      );
+    } else {
+      RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is disabled");
+    }
+
+    graph_guard_condition_ = std::make_unique<rmw_guard_condition_t>();
+    graph_guard_condition_->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
+    graph_guard_condition_->data = &guard_condition_data_;
+
+    // Initialize the serialization buffer pool.
+    serialization_buffer_pool_ = std::make_shared<rmw_zenoh_cpp::BufferPool>();
+
+    // Initialize the buffer backend context.
+    buffer_backend_context_ = std::make_unique<rmw_zenoh_cpp::BufferBackendContext>();
+    rmw_zenoh_cpp::initialize_buffer_backends(*buffer_backend_context_);
+  }
+
+  void init()
+  {
+    // Setup the liveliness subscriber to receives updates from the ROS graph
+    // and update the graph cache.
+    zenoh::Session::LivelinessSubscriberOptions sub_options =
+      zenoh::Session::LivelinessSubscriberOptions::create_default();
+    sub_options.history = true;
+
+    // This can't be in the constructor since shared_from_this() doesn't work there.
+    std::weak_ptr<Data> context_impl_data_wp = shared_from_this();
+    zenoh::ZResult result;
+    graph_subscriber_ = session_->liveliness_declare_subscriber(
+      liveliness_keyexpr_,
+      [context_impl_data_wp](const zenoh::Sample & sample) {
+        // Update the graph cache.
+        std::shared_ptr<Data> context_impl_data = context_impl_data_wp.lock();
+        if (context_impl_data == nullptr) {
+          RMW_ZENOH_LOG_ERROR_NAMED("rmw_zenoh_cpp", "Unable to obtain context_impl.");
+          return;
+        }
+        context_impl_data->update_graph_cache(
+          sample,
+          std::string(sample.get_keyexpr().as_string_view()));
+      },
+      zenoh::closures::none,
+      std::move(sub_options),
+      &result);
+
+    if (result != Z_OK) {
+      RMW_SET_ERROR_MSG("unable to create zenoh subscription");
+      throw std::runtime_error("Unable to subscribe to ROS graph updates.");
+    }
+  }
+
   // Mutex to lock when accessing members.
-  mutable std::recursive_mutex mutex_;
+  mutable std::mutex mutex_;
   // The ROS domain id of this context.
   std::size_t domain_id_;
   // Enclave, name used to find security artifacts in a sros2 keystore.
   std::string enclave_;
-  // A shared session.
-  std::shared_ptr<rmw_zenoh_cpp::ZenohSession> session_{nullptr};
-  // An optional SHM manager that is initialized of SHM is enabled in the
+  // An owned session.
+  std::shared_ptr<zenoh::Session> session_;
+  // An optional SHM context that is initialized if SHM is enabled in the
   // zenoh session config.
-  std::optional<z_owned_shm_provider_t> shm_provider_;
+  std::shared_ptr<rmw_zenoh_cpp::ShmContext> shm_;
   // Graph cache.
   std::shared_ptr<rmw_zenoh_cpp::GraphCache> graph_cache_;
+  // Pool of serialization buffers.
+  std::shared_ptr<rmw_zenoh_cpp::BufferPool> serialization_buffer_pool_;
   // ROS graph liveliness subscriber.
-  z_owned_subscriber_t graph_subscriber_;
+  // The graph_subscriber *must* exist in order for anything in this Data class,
+  // and hence rmw_zenoh_cpp, to work.
+  // However, zenoh::Subscriber does not have an empty constructor,
+  // so just declaring this as a zenoh::Subscriber fails to compile.
+  // We work around that by wrapping it in a std::optional,
+  // so the std::optional gets constructed at Data constructor time,
+  // and then we initialize graph_subscriber_ later. Note that the zenoh-cpp API
+  // liveliness_declare_subscriber() throws an exception if it fails,
+  // so this should all be safe to do.
+  std::optional<zenoh::Subscriber<void>> graph_subscriber_;
   // Equivalent to rmw_dds_common::Context's guard condition.
   // Guard condition that should be triggered when the graph changes.
   std::unique_ptr<rmw_guard_condition_t> graph_guard_condition_;
   // The GuardCondition data structure.
   rmw_zenoh_cpp::GuardCondition guard_condition_data_;
   // Shutdown flag.
-  bool is_shutdown_;
+  std::atomic<bool> is_shutdown_;
   // A counter to assign a local id for every entity created in this session.
-  std::size_t next_entity_id_;
+  std::atomic<std::size_t> next_entity_id_;
   // Nodes created from this context.
   std::unordered_map<const rmw_node_t *, std::shared_ptr<rmw_zenoh_cpp::NodeData>> nodes_;
+
+  zenoh::KeyExpr liveliness_keyexpr_;
+
+  std::unique_ptr<rmw_zenoh_cpp::BufferBackendContext> buffer_backend_context_;
 };
-
-///=============================================================================
-static void graph_sub_data_handler(z_loaned_sample_t * sample, void * data)
-{
-  z_view_string_t keystr;
-  z_keyexpr_as_view_string(z_sample_keyexpr(sample), &keystr);
-
-  auto data_ptr = static_cast<rmw_context_impl_s::Data *>(data);
-  if (data_ptr == nullptr) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "[graph_sub_data_handler] Invalid data_ptr."
-    );
-    return;
-  }
-
-  // Look up the data shared_ptr in the global map.  If it is in there, use it.
-  // If not, it is being shutdown so we can just ignore this update.
-  std::shared_ptr<rmw_context_impl_s::Data> data_shared_ptr{nullptr};
-  {
-    std::lock_guard<std::mutex> lk(data_to_data_shared_ptr_map_mutex);
-    if (data_to_data_shared_ptr_map.count(data_ptr) == 0) {
-      return;
-    }
-    data_shared_ptr = data_to_data_shared_ptr_map[data_ptr];
-  }
-
-  // Update the graph cache.
-  std::string liveliness_str(z_string_data(z_loan(keystr)), z_string_len(z_loan(keystr)));
-  data_shared_ptr->update_graph_cache(z_sample_kind(sample), std::move(liveliness_str));
-}
 
 ///=============================================================================
 rmw_context_impl_s::rmw_context_impl_s(
   const std::size_t domain_id,
   const std::string & enclave)
 {
-  data_ = std::make_shared<Data>(domain_id, std::move(enclave));
-
-  std::lock_guard<std::mutex> lk(data_to_data_shared_ptr_map_mutex);
-  data_to_data_shared_ptr_map.emplace(data_.get(), data_);
+  data_ = Data::make(domain_id, enclave);
 }
 
 ///=============================================================================
@@ -480,15 +628,15 @@ std::string rmw_context_impl_s::enclave() const
 }
 
 ///=============================================================================
-std::shared_ptr<rmw_zenoh_cpp::ZenohSession> rmw_context_impl_s::session() const
+const std::shared_ptr<zenoh::Session> rmw_context_impl_s::session() const
 {
   return data_->session();
 }
 
 ///=============================================================================
-std::optional<z_owned_shm_provider_t> & rmw_context_impl_s::shm_provider()
+const std::shared_ptr<rmw_zenoh_cpp::ShmContext> rmw_context_impl_s::shm() const
 {
-  return data_->shm_provider();
+  return data_->shm();
 }
 
 ///=============================================================================
@@ -506,11 +654,6 @@ std::size_t rmw_context_impl_s::get_next_entity_id()
 ///=============================================================================
 rmw_ret_t rmw_context_impl_s::shutdown()
 {
-  {
-    std::lock_guard<std::mutex> lk(data_to_data_shared_ptr_map_mutex);
-    data_to_data_shared_ptr_map.erase(data_.get());
-  }
-
   return data_->shutdown();
 }
 
@@ -530,6 +673,18 @@ bool rmw_context_impl_s::session_is_valid() const
 std::shared_ptr<rmw_zenoh_cpp::GraphCache> rmw_context_impl_s::graph_cache()
 {
   return data_->graph_cache();
+}
+
+///=============================================================================
+std::shared_ptr<rmw_zenoh_cpp::BufferPool> rmw_context_impl_s::serialization_buffer_pool()
+{
+  return data_->serialization_buffer_pool();
+}
+
+///=============================================================================
+rmw_zenoh_cpp::BufferBackendContext * rmw_context_impl_s::buffer_backend_context()
+{
+  return data_->buffer_backend_context();
 }
 
 ///=============================================================================

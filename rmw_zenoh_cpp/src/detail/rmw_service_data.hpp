@@ -15,8 +15,7 @@
 #ifndef DETAIL__RMW_SERVICE_DATA_HPP_
 #define DETAIL__RMW_SERVICE_DATA_HPP_
 
-#include <zenoh.h>
-
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -25,12 +24,13 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+
+#include <zenoh.hxx>
 
 #include "event.hpp"
 #include "liveliness_utils.hpp"
-#include "message_type_support.hpp"
 #include "service_type_support.hpp"
-#include "type_support_common.hpp"
 #include "zenoh_utils.hpp"
 
 #include "rcutils/allocator.h"
@@ -42,13 +42,14 @@ namespace rmw_zenoh_cpp
 {
 
 ///=============================================================================
-class ServiceData final
+class ServiceData final : public std::enable_shared_from_this<ServiceData>
 {
 public:
   // Make a shared_ptr of ServiceData.
   static std::shared_ptr<ServiceData> make(
-    std::shared_ptr<ZenohSession> session,
+    std::shared_ptr<zenoh::Session> session,
     const rmw_node_t * const node,
+    const rmw_service_t * rmw_service,
     liveliness::NodeInfo node_info,
     std::size_t node_id,
     std::size_t service_id,
@@ -56,8 +57,8 @@ public:
     const rosidl_service_type_support_t * type_support,
     const rmw_qos_profile_t * qos_profile);
 
-  // Get a copy of the TopicInfo of this ServiceData.
-  liveliness::TopicInfo topic_info() const;
+  // Borrow the immutable TopicInfo owned by this ServiceData's Entity.
+  const liveliness::TopicInfo & topic_info() const;
 
   // Returns true if liveliness token is still valid.
   bool liveliness_is_valid() const;
@@ -74,7 +75,7 @@ public:
   // Send a service response.
   rmw_ret_t send_response(
     rmw_request_id_t * request_id,
-    void * ros_response);
+    const void * ros_response);
 
   void set_on_new_request_callback(
     rmw_event_callback_t callback,
@@ -83,7 +84,7 @@ public:
   bool queue_has_data_and_attach_condition_if_not(
     rmw_wait_set_data_t * wait_set_data);
 
-  bool detach_condition_and_queue_is_empty();
+  bool detach_condition_and_queue_is_empty(rmw_wait_set_data_t * wait_set_data);
 
   // Shutdown this ServiceData.
   rmw_ret_t shutdown();
@@ -98,27 +99,48 @@ private:
   // Constructor.
   ServiceData(
     const rmw_node_t * rmw_node,
+    const rmw_service_t * rmw_service,
     std::shared_ptr<liveliness::Entity> entity,
-    std::shared_ptr<ZenohSession> sess,
+    std::shared_ptr<zenoh::Session> session,
+    zenoh::KeyExpr keyexpr,
     const void * request_type_support_impl,
     const void * response_type_support_impl,
     std::unique_ptr<RequestTypeSupport> request_type_support,
     std::unique_ptr<ResponseTypeSupport> response_type_support);
 
-  // Internal mutex.
+  // Internal mutex. Lock order: mutex_, then wait_set_data_->condition_mutex.
   mutable std::mutex mutex_;
   // The parent node.
   const rmw_node_t * rmw_node_;
+  // The rmw service.
+  const rmw_service_t * rmw_service_;
   // The Entity generated for the service.
   std::shared_ptr<liveliness::Entity> entity_;
-  // An owned keyexpression.
-  z_owned_keyexpr_t keyexpr_;
-  // A shared session.
-  std::shared_ptr<ZenohSession> sess_;
+
+  // A shared session
+  std::shared_ptr<zenoh::Session> sess_;
+  // An owned keyexpr.
+  zenoh::KeyExpr keyexpr_;
   // An owned queryable.
-  z_owned_queryable_t qable_;
+  // The Queryable *must* exist in order for anything in this ServiceData class,
+  // and hence rmw_zenoh_cpp, to work.
+  // However, zenoh::Queryable does not have an empty constructor,
+  // so just declaring this as a zenoh::Queryable fails to compile.
+  // We work around that by wrapping it in a std::optional, so the std::optional
+  // gets constructed at ServiceData constructor time,
+  // and then we initialize qable_ later. Note that the zenoh-cpp API declare_queryable() throws an
+  // exception if it fails, so this should all be safe to do.
+  std::optional<zenoh::Queryable<void>> qable_;
   // Liveliness token for the service.
-  z_owned_liveliness_token_t token_;
+  // The token_ *must* exist in order for anything in this ServiceData class,
+  // and hence rmw_zenoh_cpp, to work.
+  // However, zenoh::LivelinessToken does not have an empty constructor,
+  // so just declaring this as a zenoh::LivelinessToken fails to compile.
+  // We work around that by wrapping it in a std::optional, so the std::optional
+  // gets constructed at ServiceData constructor time,
+  // and then we initialize token_ later. Note that the zenoh-cpp API
+  // liveliness_declare_token() throws an exception if it fails, so this should all be safe to do.
+  std::optional<zenoh::LivelinessToken> token_;
   // Type support fields.
   const void * request_type_support_impl_;
   const void * response_type_support_impl_;
@@ -129,14 +151,13 @@ private:
   // Map to store the sequence_number (as given by the client) -> ZenohQuery
   using SequenceToQuery = std::unordered_map<int64_t, std::unique_ptr<ZenohQuery>>;
   std::unordered_map<size_t, SequenceToQuery> sequence_to_query_map_;
-  // Wait set data.
-  rmw_wait_set_data_t * wait_set_data_;
-  // Data callback manager.
+  // Wait set data. Guarded by mutex_, also while notifying: detach takes mutex_, so the
+  // wait set outlives the notification.
+  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  // Data callback manager. It runs user code, so never call it with mutex_ held.
   DataCallbackManager data_callback_mgr_;
   // Shutdown flag.
-  bool is_shutdown_;
-  // Whether the object has ever successfully been initialized.
-  bool initialized_;
+  std::atomic<bool> is_shutdown_;
 };
 using ServiceDataPtr = std::shared_ptr<ServiceData>;
 using ServiceDataConstPtr = std::shared_ptr<const ServiceData>;

@@ -15,8 +15,8 @@
 #ifndef DETAIL__RMW_CLIENT_DATA_HPP_
 #define DETAIL__RMW_CLIENT_DATA_HPP_
 
-#include <zenoh.h>
-
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -24,13 +24,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
+
+#include <zenoh.hxx>
 
 #include "event.hpp"
 #include "liveliness_utils.hpp"
-#include "message_type_support.hpp"
 #include "service_type_support.hpp"
-#include "type_support_common.hpp"
 #include "zenoh_utils.hpp"
 
 #include "rcutils/allocator.h"
@@ -47,7 +47,7 @@ class ClientData final : public std::enable_shared_from_this<ClientData>
 public:
   // Make a shared_ptr of ClientData.
   static std::shared_ptr<ClientData> make(
-    std::shared_ptr<ZenohSession> session,
+    std::shared_ptr<zenoh::Session> session,
     const rmw_node_t * const node,
     const rmw_client_t * client,
     liveliness::NodeInfo node_info,
@@ -57,14 +57,14 @@ public:
     const rosidl_service_type_support_t * type_support,
     const rmw_qos_profile_t * qos_profile);
 
-  // Get a copy of the TopicInfo of this ClientData.
-  liveliness::TopicInfo topic_info() const;
+  // Borrow the immutable TopicInfo owned by this ClientData's Entity.
+  const liveliness::TopicInfo & topic_info() const;
 
   // Returns true if liveliness token is still valid.
   bool liveliness_is_valid() const;
 
   // Copy the GID of this ClientData into an rmw_gid_t.
-  void copy_gid(uint8_t out_gid[RMW_GID_STORAGE_SIZE]) const;
+  std::array<uint8_t, RMW_GID_STORAGE_SIZE> copy_gid() const;
 
   // Add a new ZenohReply to the queue.
   void add_new_reply(std::unique_ptr<rmw_zenoh_cpp::ZenohReply> reply);
@@ -90,7 +90,7 @@ public:
     rmw_wait_set_data_t * wait_set_data);
 
   // Detach any attached wait set condition variable, and return whether there is data in the queue.
-  bool detach_condition_and_queue_is_empty();
+  bool detach_condition_and_queue_is_empty(rmw_wait_set_data_t * wait_set_data);
 
   // Shutdown this ClientData.
   rmw_ret_t shutdown();
@@ -107,28 +107,27 @@ private:
     const rmw_node_t * rmw_node,
     const rmw_client_t * client,
     std::shared_ptr<liveliness::Entity> entity,
-    std::shared_ptr<ZenohSession> sess,
+    std::shared_ptr<zenoh::Session> sess,
+    zenoh::Querier querier_,
     const void * request_type_support_impl,
     const void * response_type_support_impl,
     std::shared_ptr<RequestTypeSupport> request_type_support,
     std::shared_ptr<ResponseTypeSupport> response_type_support);
 
-  // Initialize the Zenoh objects for this entity.
-  bool init(std::shared_ptr<ZenohSession> session);
-
-  // Internal mutex.
-  mutable std::recursive_mutex mutex_;
+  // Internal mutex. Lock order: mutex_, then wait_set_data_->condition_mutex.
+  mutable std::mutex mutex_;
   // The parent node.
   const rmw_node_t * rmw_node_;
+  // The rmw client.
   const rmw_client_t * rmw_client_;
   // The Entity generated for the service.
   std::shared_ptr<liveliness::Entity> entity_;
   // A shared session.
-  std::shared_ptr<ZenohSession> sess_;
-  // An owned keyexpression.
-  z_owned_keyexpr_t keyexpr_;
+  std::shared_ptr<zenoh::Session> sess_;
+  // Zenoh querier
+  zenoh::Querier querier_;
   // Liveliness token for the service.
-  z_owned_liveliness_token_t token_;
+  std::optional<zenoh::LivelinessToken> token_;
   // Type support fields.
   const void * request_type_support_impl_;
   const void * response_type_support_impl_;
@@ -136,14 +135,15 @@ private:
   std::shared_ptr<ResponseTypeSupport> response_type_support_;
   // Deque to store the replies in the order they arrive.
   std::deque<std::unique_ptr<rmw_zenoh_cpp::ZenohReply>> reply_queue_;
-  // Wait set data.
-  rmw_wait_set_data_t * wait_set_data_;
-  // Data callback manager.
+  // Wait set data. Guarded by mutex_, also while notifying: detach takes mutex_, so the
+  // wait set outlives the notification.
+  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  // Data callback manager. It runs user code, so never call it with mutex_ held.
   DataCallbackManager data_callback_mgr_;
   // Sequence number for queries.
   size_t sequence_number_;
   // Shutdown flag.
-  bool is_shutdown_;
+  std::atomic<bool> is_shutdown_;
   // Whether the object has ever successfully been initialized.
   bool initialized_;
 };

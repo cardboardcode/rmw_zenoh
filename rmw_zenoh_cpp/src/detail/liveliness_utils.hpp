@@ -15,15 +15,17 @@
 #ifndef DETAIL__LIVELINESS_UTILS_HPP_
 #define DETAIL__LIVELINESS_UTILS_HPP_
 
-#include <zenoh.h>
-
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <vector>
+#include <unordered_map>
+
+#include <zenoh.hxx>
 
 #include "rmw/types.h"
 
@@ -54,17 +56,20 @@ struct TopicInfo
   std::string type_hash_;
   std::string topic_keyexpr_;
   rmw_qos_profile_t qos_;
+  // Backend metadata for Buffer message types (backend -> metadata string)
+  std::optional<std::unordered_map<std::string, std::string>> backend_metadata_;
 
   TopicInfo(
     std::size_t domain_id,
     std::string name,
     std::string type,
     std::string type_hash,
-    rmw_qos_profile_t qos);
+    rmw_qos_profile_t qos,
+    std::optional<std::unordered_map<std::string, std::string>> backend_metadata = std::nullopt);
 };
 
 ///=============================================================================
-/// Retuns the keyexpr for liveliness subscription.
+/// Returns the keyexpr for liveliness subscription.
 std::string subscription_token(size_t domain_id);
 
 ///=============================================================================
@@ -95,7 +100,7 @@ enum class EntityType : uint8_t
  *  <namespace> - The ROS namespace for this entity.  If the namespace is absolute, this function will add in an _ for later parsing reasons.
  *  <nodename> - The ROS node name for this entity.
  *
- * For entities with topic infomation, the liveliness token keyexpr have additional fields:
+ * For entities with topic information, the liveliness token keyexpr have additional fields:
  *
  * <ADMIN_SPACE>/<domainid>/<zid>/<id>/<entity>/<namespace>/<nodename>/<topic_name>/<topic_type>/<topic_type_hash>/<topic_qos>
  *  <topic_name> - The ROS topic name for this entity.
@@ -127,7 +132,7 @@ public:
   /// @param topic_info An optional topic information for relevant entities.
   /// @return An entity if all inputs are valid. This way no invalid entities can be created.
   static EntityPtr make(
-    z_id_t zid,
+    zenoh::Id zid,
     const std::string & nid,
     const std::string & id,
     EntityType type,
@@ -145,11 +150,11 @@ public:
   std::string nid() const;
 
   // Get the id of the entity local to a zenoh session.
-  // Use keyexpr_hash() to retrieve a globally unique id.
+  // Use gid_hash() to retrieve a globally unique id.
   std::string id() const;
 
   // Interim method to get a globally unique id for this entity which is the hash of the keyexpr.
-  std::size_t keyexpr_hash() const;
+  std::size_t gid_hash() const;
 
   /// Get the entity type.
   EntityType type() const;
@@ -163,16 +168,16 @@ public:
   /// Get the NodeInfo.
   NodeInfo node_info() const;
 
-  /// Get the TopicInfo if present.
-  std::optional<TopicInfo> topic_info() const;
+  /// Get the immutable TopicInfo owned by this Entity, if present.
+  const std::optional<TopicInfo> & topic_info() const;
 
   /// Get the liveliness keyexpr for this entity.
   std::string liveliness_keyexpr() const;
 
-  // Two entities are equal if their keyexpr_hash are equal.
+  // Two entities are equal if their gid_hash are equal.
   bool operator==(const Entity & other) const;
 
-  void copy_gid(uint8_t out_gid[RMW_GID_STORAGE_SIZE]) const;
+  std::array<uint8_t, RMW_GID_STORAGE_SIZE> copy_gid() const;
 
 private:
   Entity(
@@ -186,12 +191,12 @@ private:
   std::string zid_;
   std::string nid_;
   std::string id_;
-  std::size_t keyexpr_hash_;
+  std::size_t gid_hash_;
   EntityType type_;
   NodeInfo node_info_;
   std::optional<TopicInfo> topic_info_;
   std::string liveliness_keyexpr_;
-  uint8_t gid_[RMW_GID_STORAGE_SIZE];
+  std::array<uint8_t, RMW_GID_STORAGE_SIZE> gid_{};
 };
 
 ///=============================================================================
@@ -231,15 +236,10 @@ std::string qos_to_keyexpr(const rmw_qos_profile_t & qos);
 ///=============================================================================
 /// Convert a rmw_qos_profile_t from a keyexpr. Return std::nullopt if invalid.
 std::optional<rmw_qos_profile_t> keyexpr_to_qos(const std::string & keyexpr);
-
-///=============================================================================
-/// Convert a Zenoh id to a string.
-std::string zid_to_str(const z_id_t & id);
 }  // namespace liveliness
 
 ///=============================================================================
-/// Generate a hash for a given GID.
-size_t hash_gid(const uint8_t gid[RMW_GID_STORAGE_SIZE]);
+size_t hash_gid(const std::array<uint8_t, RMW_GID_STORAGE_SIZE> gid);
 }  // namespace rmw_zenoh_cpp
 
 ///=============================================================================
@@ -251,7 +251,7 @@ struct hash<rmw_zenoh_cpp::liveliness::Entity>
 {
   auto operator()(const rmw_zenoh_cpp::liveliness::Entity & entity) const -> size_t
   {
-    return entity.keyexpr_hash();
+    return entity.gid_hash();
   }
 };
 
@@ -260,7 +260,7 @@ struct hash<rmw_zenoh_cpp::liveliness::ConstEntityPtr>
 {
   auto operator()(const rmw_zenoh_cpp::liveliness::ConstEntityPtr & entity) const -> size_t
   {
-    return entity->keyexpr_hash();
+    return entity->gid_hash();
   }
 };
 
@@ -271,9 +271,25 @@ struct equal_to<rmw_zenoh_cpp::liveliness::ConstEntityPtr>
     const rmw_zenoh_cpp::liveliness::ConstEntityPtr & lhs,
     const rmw_zenoh_cpp::liveliness::ConstEntityPtr & rhs) const -> bool
   {
-    return lhs->keyexpr_hash() == rhs->keyexpr_hash();
+    return lhs->gid_hash() == rhs->gid_hash();
   }
 };
 }  // namespace std
+
+///=============================================================================
+namespace rmw_zenoh_cpp
+{
+/// Helper function to convert Entity GID to rmw_gid_t
+inline rmw_gid_t entity_gid_to_rmw_gid(
+  const liveliness::Entity & entity,
+  const char * implementation_identifier)
+{
+  rmw_gid_t gid;
+  gid.implementation_identifier = implementation_identifier;
+  auto gid_array = entity.copy_gid();
+  memcpy(gid.data, gid_array.data(), RMW_GID_STORAGE_SIZE);
+  return gid;
+}
+}  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__LIVELINESS_UTILS_HPP_

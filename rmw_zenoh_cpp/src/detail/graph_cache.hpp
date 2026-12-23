@@ -16,6 +16,7 @@
 #define DETAIL__GRAPH_CACHE_HPP_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -27,15 +28,16 @@
 
 #include "event.hpp"
 #include "liveliness_utils.hpp"
-#include "ordered_map.hpp"
 
 #include "rcutils/allocator.h"
 #include "rcutils/types.h"
 
 #include "rmw/rmw.h"
+#include "rmw/get_service_endpoint_info.h"
 #include "rmw/get_topic_endpoint_info.h"
 #include "rmw/names_and_types.h"
 
+#include <zenoh/api/id.hxx>
 
 namespace rmw_zenoh_cpp
 {
@@ -82,15 +84,15 @@ struct GraphNode
   // Map topic type to QoSMap
   using TopicTypeMap = std::unordered_map<std::string, TopicQoSMap>;
   // Map topic name to TopicTypeMap
-  // This uses a map that remembers insertion order because some parts of the client libraries
-  // expect that these are returned in the order that they were created.
-  using TopicMap = tsl::ordered_map<std::string, TopicTypeMap>;
+  // This uses a map that sort element by name because some parts of the client libraries
+  // expect that these are returned in alphabetical order.
+  using TopicMap = std::map<std::string, TopicTypeMap>;
 
   // Entries for pub/sub.
   TopicMap pubs_ = {};
   TopicMap subs_ = {};
 
-  // Entires for service/client.
+  // Entries for service/client.
   TopicMap clients_ = {};
   TopicMap services_ = {};
 };
@@ -102,15 +104,17 @@ class GraphCache final
 public:
   /// @brief Signature for a function that will be invoked by the GraphCache when a QoS
   ///   event is detected.
-  using GraphCacheEventCallback = std::function<void (std::unique_ptr<rmw_zenoh_event_status_t>)>;
-  /// Callback to be triggered when a publication cache is detected in the ROS Graph.
-  using QueryingSubscriberCallback = std::function<void (const std::string & queryable_prefix)>;
+  using GraphCacheEventCallback = std::function<void (int32_t change)>;
+
+  /// @brief Signature for a function that will be invoked when an entity is discovered.
+  ///   Used for Buffer-aware publishers/subscribers to dynamically create endpoints.
+  using EntityDiscoveryCallback = std::function<void (const liveliness::Entity &)>;
 
   /// @brief Constructor
   /// @param id The id of the zenoh session that is building the graph cache.
   ///   This is used to infer which entities originated from the current session
   ///   so that appropriate event callbacks may be triggered.
-  explicit GraphCache(const z_id_t & zid);
+  explicit GraphCache(const zenoh::Id & zid);
 
   // Parse a PUT message over a token's key-expression and update the graph.
   void parse_put(const std::string & keyexpr, bool ignore_from_current_session = false);
@@ -171,6 +175,13 @@ public:
     bool no_demangle,
     rmw_topic_endpoint_info_array_t * endpoints_info) const;
 
+  rmw_ret_t get_entities_info_by_service(
+    liveliness::EntityType entity_type,
+    rcutils_allocator_t * allocator,
+    const char * service_name,
+    bool no_demangle,
+    rmw_service_endpoint_info_array_t * endpoints_info) const;
+
   rmw_ret_t service_server_is_available(
     const liveliness::TopicInfo & client_topic_info,
     bool * is_available) const;
@@ -178,24 +189,39 @@ public:
   /// Set a qos event callback for an entity from the current session.
   /// @note The callback will be removed when the entity is removed from the graph.
   void set_qos_event_callback(
-    std::size_t entity_keyexpr_hash,
+    std::size_t entity_gid_hash,
     const rmw_zenoh_event_type_t & event_type,
     GraphCacheEventCallback callback);
 
   /// Remove all qos event callbacks for an entity.
-  void remove_qos_event_callbacks(std::size_t entity_keyexpr_hash);
+  void remove_qos_event_callbacks(std::size_t entity_gid_hash);
+
+  /// Register a callback for when a subscriber is discovered on a topic
+  /// (for Buffer-aware publishers).
+  /// @param topic_name The topic name to monitor
+  /// @param publisher_gid_hash The gid hash of the publisher registering the callback
+  /// @param callback The callback function to invoke when a subscriber is discovered
+  void register_subscriber_discovery_callback(
+    const std::string & topic_name,
+    std::size_t publisher_gid_hash,
+    EntityDiscoveryCallback callback);
+
+  /// Register a callback for when a publisher is discovered on a topic
+  /// (for Buffer-aware subscribers).
+  /// @param topic_name The topic name to monitor
+  /// @param subscriber_gid_hash The gid hash of the subscriber registering the callback
+  /// @param callback The callback function to invoke when a publisher is discovered
+  void register_publisher_discovery_callback(
+    const std::string & topic_name,
+    std::size_t subscriber_gid_hash,
+    EntityDiscoveryCallback callback);
+
+  /// Unregister all discovery callbacks for an entity.
+  /// @param gid_hash The gid hash of the entity
+  void unregister_discovery_callbacks(std::size_t gid_hash);
 
   /// Returns true if the entity is a publisher or client. False otherwise.
   static bool is_entity_pub(const liveliness::Entity & entity);
-
-  void set_querying_subscriber_callback(
-    const std::string & sub_keyexpr,
-    const std::size_t sub_keyexpr_hash,
-    QueryingSubscriberCallback cb);
-
-  void remove_querying_subscriber_callback(
-    const std::string & sub_keyexpr,
-    const std::size_t sub_keyexpr_hash);
 
 private:
   // Helper function to convert an Entity into a GraphNode.
@@ -203,11 +229,16 @@ private:
   std::shared_ptr<GraphNode> make_graph_node(const liveliness::Entity & entity) const;
 
   // Helper function to update TopicMap within the node the cache for the entire graph.
-  void update_topic_maps_for_put(
+  // Returns any discovery callbacks that should be invoked by the caller
+  // *outside* graph_mutex_ to prevent re-entrant deadlock.
+  std::vector<EntityDiscoveryCallback> update_topic_maps_for_put(
     GraphNodePtr graph_node,
     liveliness::ConstEntityPtr entity);
 
-  void update_topic_map_for_put(
+  // Returns discovery callbacks to invoke; never invokes them directly.
+  // Callers must hold graph_mutex_ when calling, and must invoke the returned
+  // callbacks *after* releasing graph_mutex_.
+  std::vector<EntityDiscoveryCallback> update_topic_map_for_put(
     GraphNode::TopicMap & topic_map,
     liveliness::ConstEntityPtr entity,
     bool report_events = false);
@@ -229,14 +260,9 @@ private:
   bool is_entity_local(const liveliness::Entity & entity) const;
 
   void update_event_counters(
-    const std::string & topic_name,
+    liveliness::ConstEntityPtr entity,
     const rmw_zenoh_event_type_t event_id,
     int32_t change);
-
-  // Take status and reset change counters.
-  std::unique_ptr<rmw_zenoh_event_status_t> take_event_status(
-    const std::string & topic_name,
-    const rmw_zenoh_event_type_t event_id);
 
   void handle_matched_events_for_put(
     liveliness::ConstEntityPtr entity,
@@ -245,10 +271,6 @@ private:
   void handle_matched_events_for_del(
     liveliness::ConstEntityPtr entity,
     const GraphNode::TopicQoSMap & topic_qos_map);
-
-  using EntityEventMap =
-    std::unordered_map<liveliness::ConstEntityPtr, std::unordered_set<rmw_zenoh_event_type_t>>;
-  void take_entities_with_events(const EntityEventMap & entities_with_events);
 
   std::string zid_str_;
   /*
@@ -286,7 +308,7 @@ private:
   GraphNode::TopicMap graph_services_ = {};
 
   using GraphEventCallbacks = std::unordered_map<rmw_zenoh_event_type_t, GraphCacheEventCallback>;
-  // Map an entity's keyexpr_hash to a map of event callbacks.
+  // Map an entity's gid_hash to a map of event callbacks.
   // Note: Since we use unordered_map, we will only store a single callback for an
   // entity string. So we do not support the case where a node create a duplicate
   // pub/sub with the exact same topic, type & QoS but registers a different callback
@@ -295,13 +317,23 @@ private:
   using GraphEventCallbackMap = std::unordered_map<std::size_t, GraphEventCallbacks>;
   // EventCallbackMap for each type of event we support in rmw_zenoh_cpp.
   GraphEventCallbackMap event_callbacks_;
-  // Map key expressions to a map of sub keyexpr_hash and QueryingSubscriberCallback.
-  std::unordered_map<std::string, std::unordered_map<std::size_t,
-    QueryingSubscriberCallback>> querying_subs_cbs_;
-  // Counters to track changes to event statues for each topic.
-  std::unordered_map<std::string,
-    std::array<rmw_zenoh_event_status_t, ZENOH_EVENT_ID_MAX + 1>> event_statuses_;
+  // Map an entity's gid_hash to another map of event_types which map to the change in
+  // number of events.
+  // This map is used to track changes of events which do not have callbacks registered yet.
+  // When a callback does get registered, we check for any change history and trigger the callback
+  // immediately after which we reset this map accordingly.
+  std::unordered_map<std::size_t,
+    std::unordered_map<rmw_zenoh_event_type_t, int32_t>> unregistered_event_changes_;
   std::mutex events_mutex_;
+
+  // Discovery callbacks for Buffer-aware endpoints
+  // Map: (topic_name, publisher_gid_hash) -> callback for subscriber discovery
+  std::unordered_map<std::string,
+    std::unordered_map<std::size_t, EntityDiscoveryCallback>> subscriber_discovery_callbacks_;
+  // Map: (topic_name, subscriber_gid_hash) -> callback for publisher discovery
+  std::unordered_map<std::string,
+    std::unordered_map<std::size_t, EntityDiscoveryCallback>> publisher_discovery_callbacks_;
+  std::mutex discovery_mutex_;
 
   // Mutex to lock before modifying the members above.
   mutable std::mutex graph_mutex_;

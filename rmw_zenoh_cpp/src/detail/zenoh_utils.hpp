@@ -15,52 +15,33 @@
 #ifndef DETAIL__ZENOH_UTILS_HPP_
 #define DETAIL__ZENOH_UTILS_HPP_
 
-#include <zenoh.h>
+#include <zenoh.hxx>
 
 #include <chrono>
-#include <functional>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
 #include <optional>
-
-#include "rmw/types.h"
+#include <variant>
+#include <vector>
 
 namespace rmw_zenoh_cpp
 {
-
-/// A wrapped zenoh session with customized destruction.
-///=============================================================================
-class ZenohSession final
-{
-public:
-  ZenohSession(z_owned_session_t sess)
-  : inner_(sess) {}
-  const z_loaned_session_t * loan();
-  ~ZenohSession();
-
-private:
-  z_owned_session_t inner_;
-};
-
-///=============================================================================
-void
-create_map_and_set_sequence_num(
-  z_owned_bytes_t * out_bytes, int64_t sequence_number,
-  uint8_t gid[RMW_GID_STORAGE_SIZE]);
-
 ///=============================================================================
 // A class to store the replies to service requests.
 class ZenohReply final
 {
 public:
-  ZenohReply(const z_loaned_reply_t * reply, std::chrono::nanoseconds::rep received_timestamp);
+  ZenohReply(const zenoh::Reply & reply, std::chrono::nanoseconds::rep received_timestamp);
 
-  ~ZenohReply();
+  ~ZenohReply() = default;
 
-  std::optional<const z_loaned_sample_t *> get_sample() const;
+  const zenoh::Reply & get_sample() const;
 
   std::chrono::nanoseconds::rep get_received_timestamp() const;
 
 private:
-  z_owned_reply_t reply_;
+  std::optional<zenoh::Reply> reply_;
   std::chrono::nanoseconds::rep received_timestamp_;
 };
 
@@ -69,17 +50,94 @@ private:
 class ZenohQuery final
 {
 public:
-  ZenohQuery(const z_loaned_query_t * query, std::chrono::nanoseconds::rep received_timestamp);
+  ZenohQuery(const zenoh::Query & query, std::chrono::nanoseconds::rep received_timestamp);
 
-  ~ZenohQuery();
+  ~ZenohQuery() = default;
 
-  const z_loaned_query_t * get_query() const;
+  const zenoh::Query & get_query() const;
 
   std::chrono::nanoseconds::rep get_received_timestamp() const;
 
 private:
-  z_owned_query_t query_;
+  zenoh::Query query_;
   std::chrono::nanoseconds::rep received_timestamp_;
+};
+
+///=============================================================================
+int64_t get_system_time_in_ns();
+
+///=============================================================================
+class Payload
+{
+public:
+  explicit Payload(const zenoh::Bytes & bytes);
+
+  ~Payload() = default;
+
+  const uint8_t * data() const;
+
+  size_t size() const;
+
+  bool empty() const;
+
+private:
+  struct Contiguous
+  {
+    zenoh::Slice slice;
+    zenoh::Bytes bytes;
+  };
+  using NonContiguous = std::vector<uint8_t>;
+  using Empty = std::nullptr_t;
+  // Is `std::vector<uint8_t>` in case of a non-contiguous payload
+  // and `zenoh::Slice` plus a `zenoh::Bytes` otherwise.
+  std::variant<NonContiguous, Contiguous, Empty> bytes_;
+};
+
+///=============================================================================
+struct ShmContext
+{
+  size_t msgsize_threshold;
+
+  explicit ShmContext(size_t msgsize_threshold);
+
+  std::optional<zenoh::SharedShmProvider> get_shm_provider(zenoh::Session & session);
+};
+
+///=============================================================================
+class BufferPool
+{
+public:
+  class Buffer
+  {
+    friend class BufferPool;
+
+public:
+    uint8_t * data;
+    size_t size;
+
+private:
+    Buffer(uint8_t * data_ptr, size_t size_val)
+    : data(data_ptr), size(size_val) {}
+  };
+
+  BufferPool();
+
+  ~BufferPool();
+
+  std::optional<Buffer> allocate(size_t size);
+
+  void deallocate(Buffer buffer);
+
+private:
+  std::vector<Buffer> buffers_;
+  std::mutex mutex_;
+  size_t max_size_;
+  size_t size_;
+  // NOTE(fuzzypixelz): Pooled buffers are recycled with the expectation that they would reside in
+  // cache, thus this this value should be comparable to the size of a modern CPU cache. The default
+  // value (8 MiB) is relatively conservative as CPU cache sizes range from a few MiB to a few
+  // hundred MiB.
+  const size_t DEFAULT_MAX_SIZE = 8 * 1024 * 1024;
 };
 }  // namespace rmw_zenoh_cpp
 

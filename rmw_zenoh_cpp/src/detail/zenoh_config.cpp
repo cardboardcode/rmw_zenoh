@@ -16,12 +16,23 @@
 
 #include <rcutils/env.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <limits>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <unordered_map>
+#include <utility>
+
+#include <zenoh.hxx>
+#include <zenoh/api/config.hxx>
 
 #include "logging_macros.hpp"
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <ament_index_cpp/get_package_share_path.hpp>
+#include <ament_index_cpp/get_package_prefix.hpp> /* for PackageNotFoundError */
 #include <rmw/impl/cpp/macros.hpp>
 
 ///=============================================================================
@@ -40,53 +51,98 @@ static const std::unordered_map<ConfigurableEntity,
 };
 
 static const char * router_check_attempts_envar = "ZENOH_ROUTER_CHECK_ATTEMPTS";
+static const char * zenoh_shm_alloc_size_envar = "ZENOH_SHM_ALLOC_SIZE";
+static const char * zenoh_shm_message_size_threshold_envar = "ZENOH_SHM_MESSAGE_SIZE_THRESHOLD";
+/// Allow users to override the configuration using key-value pairs.
+/// The supporting syntax is "key1=value2;key2=value2;...". For instance,
+/// ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/127.0.0.1:7448"];scouting/multicast/enabled=true'
+static const char * zenoh_config_override = "ZENOH_CONFIG_OVERRIDE";
 
-rmw_ret_t _get_z_config(
+std::optional<zenoh::Config> _get_z_config(
   const char * envar_name,
-  const char * default_uri,
-  z_owned_config_t * config)
+  const std::filesystem::path & default_uri)
 {
-  const char * configured_uri;
+  std::filesystem::path configured_uri;
   const char * envar_uri;
   // Get the path to the zenoh configuration file from the environment variable.
   if (NULL != rcutils_get_env(envar_name, &envar_uri)) {
     // NULL is returned if everything is ok.
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp", "Envar %s cannot be read.", envar_name);
-    return RMW_RET_ERROR;
+    return std::nullopt;
   }
+  std::filesystem::path envar_uri_p(envar_uri);
   // If the environment variable is set, try to read the configuration from the file,
   // if the environment variable is not set use internal configuration
-  configured_uri = envar_uri[0] != '\0' ? envar_uri : default_uri;
+  configured_uri = envar_uri[0] != '\0' ? envar_uri_p : default_uri;
   // Try to read the configuration
-  if (zc_config_from_file(config, configured_uri) != Z_OK) {
+  zenoh::ZResult result;
+  zenoh::Config config = zenoh::Config::from_file(configured_uri.string(), &result);
+  if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Invalid configuration file %s", configured_uri);
-    return RMW_RET_ERROR;
+      "Invalid configuration file %s", configured_uri.c_str());
+    return std::nullopt;
   }
+
+  // Override the zenoh config by key/value pairs.
+  const char * key_val_pairs_str;
+  if (NULL != rcutils_get_env(zenoh_config_override, &key_val_pairs_str)) {
+    // NULL is returned if everything is ok.
+    RMW_ZENOH_LOG_ERROR_NAMED(
+    "rmw_zenoh_cpp", "Envar %s cannot be read. Ignoring override...", zenoh_config_override);
+    return config;
+  }
+  if (key_val_pairs_str[0] != '\0') {
+    std::stringstream ss(key_val_pairs_str);
+    std::string pair;
+    while (std::getline(ss, pair, ';')) {
+      std::stringstream pair_stream(pair);
+      std::string key, val;
+      if (std::getline(pair_stream, key, '=') && std::getline(pair_stream, val)) {
+        config.insert_json5(key, val, &result);
+        if (result != Z_OK) {
+          RMW_ZENOH_LOG_WARN_NAMED(
+            "rmw_zenoh_cpp",
+            "Ignore the invalid configuration key-value pair: (%s, %s)", key.c_str(), val.c_str());
+        }
+      }
+    }
+  }
+
   RMW_ZENOH_LOG_DEBUG_NAMED(
     "rmw_zenoh_cpp",
-    "configured using configuration file %s", configured_uri);
-  return RMW_RET_OK;
+    "configured using configuration file %s", configured_uri.c_str());
+  return config;
 }
 }  // namespace
 
 ///=============================================================================
-rmw_ret_t get_z_config(const ConfigurableEntity & entity, z_owned_config_t * config)
+std::optional<zenoh::Config> get_z_config(const ConfigurableEntity & entity)
 {
   auto envar_map_it = envar_map.find(entity);
   if (envar_map_it == envar_map.end()) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp", "get_z_config called with invalid ConfigurableEntity.");
-    return RMW_RET_ERROR;
+    return std::nullopt;
   }
-  // Get the absolute path to the default configuration file.
-  static const std::string path_to_config_folder =
-    ament_index_cpp::get_package_share_directory("rmw_zenoh_cpp") + "/config/";
-  const std::string default_config_path = path_to_config_folder + envar_map_it->second.second;
 
-  return _get_z_config(envar_map_it->second.first, default_config_path.c_str(), config);
+  std::filesystem::path default_config_path;
+
+  try {
+    // Get the absolute path to the default configuration file.
+    std::filesystem::path path_to_config_folder =
+      ament_index_cpp::get_package_share_path("rmw_zenoh_cpp") / "config";
+
+    default_config_path = path_to_config_folder / envar_map_it->second.second;
+  } catch (const ament_index_cpp::PackageNotFoundError & e) {
+    RMW_ZENOH_LOG_WARN_NAMED(
+      "rmw_zenoh_cpp",
+      "Failed to find rmw_zenoh_cpp package in ament_index (%s). "
+      "Relying on 'ZENOH_*_CONFIG_URI' ENV vars.", e.what());
+  }
+
+  return _get_z_config(envar_map_it->second.first, default_config_path);
 }
 
 ///=============================================================================
@@ -119,4 +175,68 @@ std::optional<uint64_t> zenoh_router_check_attempts()
   // If unset, use the default.
   return default_value;
 }
+
+///=============================================================================
+std::optional<size_t> zenoh_shm_alloc_size()
+{
+  const char * envar_value;
+
+  if (NULL != rcutils_get_env(zenoh_shm_alloc_size_envar, &envar_value)) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp", "Envar %s cannot be read. Report this bug.",
+      zenoh_shm_alloc_size_envar);
+    return std::nullopt;
+  }
+
+  // If the environment variable contains a value, handle it accordingly.
+  if (envar_value[0] != '\0') {
+    const auto read_value = std::strtoull(envar_value, nullptr, 10);
+    if (read_value > 0) {
+      if (read_value > std::numeric_limits<size_t>::max()) {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp", "Envar %s: value is too large!",
+          zenoh_shm_alloc_size_envar);
+      } else {
+        return read_value;
+      }
+    }
+  }
+
+  return std::nullopt;
+}
+
+///=============================================================================
+std::optional<size_t> zenoh_shm_message_size_threshold()
+{
+  const char * envar_value;
+
+  if (NULL != rcutils_get_env(zenoh_shm_message_size_threshold_envar, &envar_value)) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp", "Envar %s cannot be read. Report this bug.",
+      zenoh_shm_message_size_threshold_envar);
+    return std::nullopt;
+  }
+
+  // If the environment variable contains a value, handle it accordingly.
+  if (envar_value[0] != '\0') {
+    const auto read_value = std::strtoull(envar_value, nullptr, 10);
+    if (read_value > 0) {
+      if (read_value > std::numeric_limits<size_t>::max()) {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp", "Envar %s: value is too large!",
+          zenoh_shm_message_size_threshold_envar);
+      } else if ((read_value & (read_value - 1)) != 0) {  // power of 2 check
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp", "Envar %s: value must be power of 2!",
+          zenoh_shm_message_size_threshold_envar);
+
+      } else {
+        return read_value;
+      }
+    }
+  }
+
+  return std::nullopt;
+}
+
 }  // namespace rmw_zenoh_cpp

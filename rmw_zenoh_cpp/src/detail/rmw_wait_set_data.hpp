@@ -29,7 +29,7 @@ struct rmw_wait_set_data_t
   // there isn't a race in rmw_wait().  That could happen because of the following sequence:
   //
   // 1. Without taking a lock, rmw_wait() checks if any of the entities in the wait_set are ready,
-  //    and if not attachs the condition_variable to it.
+  //    and if not attaches the condition_variable to it.
   // 2. It then takes the lock, and sleeps on the condition_variable.
   //
   // However, doing step 1 takes time, and checks in a particular order: guard_conditions, events,
@@ -40,7 +40,7 @@ struct rmw_wait_set_data_t
   //
   // To solve the issue, rmw_wait() still does all of the checking and attaching unlocked. However,
   // the "notify" method of each entity takes the condition_mutex lock, and in addition to kicking
-  // the condition_variable it sets "triggreed" in this structure to "true". Then after rmw_wait()
+  // the condition_variable it sets "triggered" in this structure to "true". Then after rmw_wait()
   // has finished attaching, it takes the lock and sets a predicate on the condition_variable so
   // that it will quit if wait_set_data->triggered is true. Thus, if one of the entities became
   // ready after we checked, the condition_variable will notice it and not go to sleep.

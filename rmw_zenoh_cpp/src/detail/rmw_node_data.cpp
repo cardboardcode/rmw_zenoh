@@ -14,6 +14,7 @@
 
 #include "rmw_node_data.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -24,13 +25,15 @@
 
 #include "rcpputils/scope_exit.hpp"
 
+#include "rmw/error_handling.h"
+
 namespace rmw_zenoh_cpp
 {
 ///=============================================================================
 std::shared_ptr<NodeData> NodeData::make(
   const rmw_node_t * const node,
   std::size_t id,
-  const z_loaned_session_t * session,
+  std::shared_ptr<zenoh::Session> session,
   std::size_t domain_id,
   const std::string & namespace_,
   const std::string & node_name,
@@ -38,7 +41,7 @@ std::shared_ptr<NodeData> NodeData::make(
 {
   // Create the entity.
   auto entity = rmw_zenoh_cpp::liveliness::Entity::make(
-    z_info_zid(session),
+    session->get_zid(),
     std::to_string(id),
     std::to_string(id),
     rmw_zenoh_cpp::liveliness::EntityType::Node,
@@ -58,21 +61,18 @@ std::shared_ptr<NodeData> NodeData::make(
 
   // Create the liveliness token.
   std::string liveliness_keyexpr = entity->liveliness_keyexpr();
-  z_view_keyexpr_t liveliness_ke;
-  z_view_keyexpr_from_str(&liveliness_ke, liveliness_keyexpr.c_str());
-  z_owned_liveliness_token_t token;
-  if (z_liveliness_declare_token(session, &token, z_loan(liveliness_ke), NULL) != Z_OK) {
+  zenoh::ZResult result;
+  auto token = session->liveliness_declare_token(
+    zenoh::KeyExpr(liveliness_keyexpr),
+    zenoh::Session::LivelinessDeclarationOptions::create_default(),
+    &result);
+  if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create liveliness token for the node.");
     return nullptr;
   }
-  auto free_token = rcpputils::make_scope_exit(
-    [&token]() {
-      z_drop(z_move(token));
-    });
 
-  free_token.cancel();
   return std::shared_ptr<NodeData>(
     new NodeData{
       node,
@@ -87,7 +87,7 @@ NodeData::NodeData(
   const rmw_node_t * const node,
   std::size_t id,
   std::shared_ptr<liveliness::Entity> entity,
-  z_owned_liveliness_token_t token)
+  zenoh::LivelinessToken token)
 : node_(node),
   id_(std::move(id)),
   entity_(std::move(entity)),
@@ -114,21 +114,20 @@ NodeData::~NodeData()
 ///=============================================================================
 std::size_t NodeData::id() const
 {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
   return id_;
 }
 
 ///=============================================================================
 bool NodeData::create_pub_data(
   const rmw_publisher_t * const publisher,
-  std::shared_ptr<ZenohSession> session,
+  std::shared_ptr<zenoh::Session> session,
   std::size_t id,
   const std::string & topic_name,
   const rosidl_message_type_support_t * type_support,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  if (is_shutdown_) {
+  std::lock_guard<std::mutex> lock_guard(mutex_);
+  if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create PublisherData as the NodeData has been shutdown.");
@@ -143,7 +142,8 @@ bool NodeData::create_pub_data(
   }
 
   auto pub_data = PublisherData::make(
-    std::move(session),
+    session,
+    publisher,
     node_,
     entity_->node_info(),
     id_,
@@ -168,7 +168,7 @@ bool NodeData::create_pub_data(
 ///=============================================================================
 PublisherDataPtr NodeData::get_pub_data(const rmw_publisher_t * const publisher)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
+  std::lock_guard<std::mutex> lock_guard(mutex_);
   auto it = pubs_.find(publisher);
   if (it == pubs_.end()) {
     return nullptr;
@@ -180,22 +180,40 @@ PublisherDataPtr NodeData::get_pub_data(const rmw_publisher_t * const publisher)
 ///=============================================================================
 void NodeData::delete_pub_data(const rmw_publisher_t * const publisher)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  pubs_.erase(publisher);
+  std::shared_ptr<PublisherData> data;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    auto it = pubs_.find(publisher);
+    if (it == pubs_.end()) {
+      return;
+    }
+    data = it->second;
+    pubs_.erase(it);
+  }
+  // Shut down the entity on this (application) thread, outside mutex_.
+  // If an in-flight zenoh callback still holds the last reference, the
+  // destructor would otherwise run the blocking undeclare on that callback's
+  // own thread and deadlock waiting for the callback to finish.
+  if (data->shutdown() != RMW_RET_OK) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to shutdown publisher within rmw_zenoh while deleting it.");
+  }
 }
 
 ///=============================================================================
 bool NodeData::create_sub_data(
   const rmw_subscription_t * const subscription,
-  std::shared_ptr<ZenohSession> session,
+  std::shared_ptr<zenoh::Session> session,
   std::shared_ptr<GraphCache> graph_cache,
   std::size_t id,
   const std::string & topic_name,
   const rosidl_message_type_support_t * type_support,
-  const rmw_qos_profile_t * qos_profile)
+  const rmw_qos_profile_t * qos_profile,
+  const rmw_subscription_options_t & sub_options)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  if (is_shutdown_) {
+  std::lock_guard<std::mutex> lock_guard(mutex_);
+  if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create SubscriptionData as the NodeData has been shutdown.");
@@ -210,7 +228,7 @@ bool NodeData::create_sub_data(
   }
 
   auto sub_data = SubscriptionData::make(
-    std::move(session),
+    session,
     std::move(graph_cache),
     node_,
     entity_->node_info(),
@@ -218,7 +236,8 @@ bool NodeData::create_sub_data(
     std::move(id),
     std::move(topic_name),
     type_support,
-    qos_profile);
+    qos_profile,
+    sub_options);
   if (sub_data == nullptr) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
@@ -236,7 +255,7 @@ bool NodeData::create_sub_data(
 ///=============================================================================
 SubscriptionDataPtr NodeData::get_sub_data(const rmw_subscription_t * const subscription)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
+  std::lock_guard<std::mutex> lock_guard(mutex_);
   auto it = subs_.find(subscription);
   if (it == subs_.end()) {
     return nullptr;
@@ -248,21 +267,38 @@ SubscriptionDataPtr NodeData::get_sub_data(const rmw_subscription_t * const subs
 ///=============================================================================
 void NodeData::delete_sub_data(const rmw_subscription_t * const subscription)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  subs_.erase(subscription);
+  std::shared_ptr<SubscriptionData> data;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    auto it = subs_.find(subscription);
+    if (it == subs_.end()) {
+      return;
+    }
+    data = it->second;
+    subs_.erase(it);
+  }
+  // Shut down the entity on this (application) thread, outside mutex_.
+  // If an in-flight zenoh callback still holds the last reference, the
+  // destructor would otherwise run the blocking undeclare on that callback's
+  // own thread and deadlock waiting for the callback to finish.
+  if (data->shutdown() != RMW_RET_OK) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to shutdown subscription within rmw_zenoh while deleting it.");
+  }
 }
 
 ///=============================================================================
 bool NodeData::create_service_data(
   const rmw_service_t * const service,
-  std::shared_ptr<ZenohSession> session,
+  std::shared_ptr<zenoh::Session> session,
   std::size_t id,
   const std::string & service_name,
   const rosidl_service_type_support_t * type_supports,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  if (is_shutdown_) {
+  std::lock_guard<std::mutex> lock_guard(mutex_);
+  if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create ServiceData as the NodeData has been shutdown.");
@@ -277,8 +313,9 @@ bool NodeData::create_service_data(
   }
 
   auto service_data = ServiceData::make(
-    std::move(session),
+    session,
     node_,
+    service,
     entity_->node_info(),
     id_,
     std::move(id),
@@ -302,7 +339,7 @@ bool NodeData::create_service_data(
 ///=============================================================================
 ServiceDataPtr NodeData::get_service_data(const rmw_service_t * const service)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
+  std::lock_guard<std::mutex> lock_guard(mutex_);
   auto it = services_.find(service);
   if (it == services_.end()) {
     return nullptr;
@@ -314,22 +351,39 @@ ServiceDataPtr NodeData::get_service_data(const rmw_service_t * const service)
 ///=============================================================================
 void NodeData::delete_service_data(const rmw_service_t * const service)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  services_.erase(service);
+  std::shared_ptr<ServiceData> data;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    auto it = services_.find(service);
+    if (it == services_.end()) {
+      return;
+    }
+    data = it->second;
+    services_.erase(it);
+  }
+  // Shut down the entity on this (application) thread, outside mutex_.
+  // If an in-flight zenoh callback still holds the last reference, the
+  // destructor would otherwise run the blocking undeclare on that callback's
+  // own thread and deadlock waiting for the callback to finish.
+  if (data->shutdown() != RMW_RET_OK) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to shutdown service within rmw_zenoh while deleting it.");
+  }
 }
 
 
 ///=============================================================================
 bool NodeData::create_client_data(
   const rmw_client_t * const client,
-  std::shared_ptr<ZenohSession> session,
+  std::shared_ptr<zenoh::Session> session,
   std::size_t id,
   const std::string & service_name,
   const rosidl_service_type_support_t * type_supports,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  if (is_shutdown_) {
+  std::lock_guard<std::mutex> lock_guard(mutex_);
+  if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create ClientData as the NodeData has been shutdown.");
@@ -344,7 +398,7 @@ bool NodeData::create_client_data(
   }
 
   auto client_data = ClientData::make(
-    std::move(session),
+    session,
     node_,
     client,
     entity_->node_info(),
@@ -370,7 +424,7 @@ bool NodeData::create_client_data(
 ///=============================================================================
 ClientDataPtr NodeData::get_client_data(const rmw_client_t * const client)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
+  std::lock_guard<std::mutex> lock_guard(mutex_);
   auto it = clients_.find(client);
   if (it == clients_.end()) {
     return nullptr;
@@ -382,23 +436,48 @@ ClientDataPtr NodeData::get_client_data(const rmw_client_t * const client)
 ///=============================================================================
 void NodeData::delete_client_data(const rmw_client_t * const client)
 {
-  std::lock_guard<std::recursive_mutex> lock_guard(mutex_);
-  clients_.erase(client);
+  std::shared_ptr<ClientData> data;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    auto it = clients_.find(client);
+    if (it == clients_.end()) {
+      return;
+    }
+    data = it->second;
+    clients_.erase(it);
+  }
+  // Shut down the entity on this (application) thread, outside mutex_.
+  // If an in-flight zenoh callback still holds the last reference, the
+  // destructor would otherwise run the blocking undeclare on that callback's
+  // own thread and deadlock waiting for the callback to finish.
+  if (data->shutdown() != RMW_RET_OK) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to shutdown client within rmw_zenoh while deleting it.");
+  }
 }
 
 ///=============================================================================
 rmw_ret_t NodeData::shutdown()
 {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
   rmw_ret_t ret = RMW_RET_OK;
-  if (is_shutdown_) {
+  bool expected = false;
+  if (!is_shutdown_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+      std::memory_order_relaxed))
+  {
     return ret;
   }
 
   // Unregister this node from the ROS graph.
-  z_liveliness_undeclare_token(z_move(token_));
+  zenoh::ZResult result;
+  std::move(token_).value().undeclare(&result);
+  if (result != Z_OK) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to undeclare the liveliness token");
+    return RMW_RET_ERROR;
+  }
 
-  is_shutdown_ = true;
   return ret;
 }
 
@@ -406,8 +485,7 @@ rmw_ret_t NodeData::shutdown()
 // Check if the Node is shutdown.
 bool NodeData::is_shutdown() const
 {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  return is_shutdown_;
+  return is_shutdown_.load(std::memory_order_acquire);
 }
 
 }  // namespace rmw_zenoh_cpp

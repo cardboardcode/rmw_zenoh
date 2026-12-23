@@ -15,11 +15,12 @@
 #ifndef DETAIL__ZENOH_CONFIG_HPP_
 #define DETAIL__ZENOH_CONFIG_HPP_
 
-#include <zenoh.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <optional>
-#include <unordered_map>
-#include <utility>
+
+#include <zenoh.hxx>
+#include <zenoh/api/config.hxx>
 
 #include "rmw/ret_types.h"
 
@@ -46,9 +47,9 @@ enum class ConfigurableEntity : uint8_t
 ///     is configured using the rmw_zenoh default configuration file.
 /// @param entity The zenoh entity to be configured.
 /// @param config The zenoh configuration to be filled.
-/// @returns `RMW_RET_OK` if the configuration was successfully loaded.
+/// @returns The zenoh configuration to be filled.
 [[nodiscard]]
-rmw_ret_t get_z_config(const ConfigurableEntity & entity, z_owned_config_t * config);
+std::optional<zenoh::Config> get_z_config(const ConfigurableEntity & entity);
 
 ///=============================================================================
 /// Get the number of times rmw_init should try to connect to a zenoh router
@@ -56,10 +57,33 @@ rmw_ret_t get_z_config(const ConfigurableEntity & entity, z_owned_config_t * con
 /// @details The behavior is as follows:
 ///   - If not set or 0, the max value is returned.
 ///   - If less than 0, std::nullopt is returned.
-///   - Else value of environemnt variable is returned.
+///   - Else value of environment variable is returned.
 /// @return The number of times to try connecting to a zenoh router and
 ///   std::nullopt if establishing a connection to a router is not required.
 std::optional<uint64_t> zenoh_router_check_attempts();
+
+///=============================================================================
+/// WARN: This configuration parameter is deprecated, please check
+/// transport_optimization\pool_size` Config.json parameter instead.
+/// Get the amount of shared memory to be pre-allocated for Zenoh SHM operation
+/// based on the environment variable ZENOH_SHM_ALLOC_SIZE.
+/// @details The behavior is as follows:
+///   - If not set or <= 0, nullopt is returned - the default Config value is used.
+///   - Else value of environemnt variable is returned.
+/// @return The amount of shared memory to be pre-allocated for Zenoh SHM operation
+std::optional<size_t> zenoh_shm_alloc_size();
+
+///=============================================================================
+/// WARN: This envvar is deprecated and, if set, now used to override corresponding
+/// Zenoh Config parameter `transport_optimization\message_size_threshold`.
+/// Message size threshold for implicit SHM optimization based on the environment
+/// variable ZENOH_SHM_MESSAGE_SIZE_THRESHOLD.
+/// Messages smaller than this threshold will not be forwarded through Zenoh SHM
+/// @details The behavior is as follows:
+///   - If not set or <= 0, nullopt is returned - the default Config value is used.
+///   - Else value of environemnt variable is returned.
+/// @return The amount of shared memory to be pre-allocated for Zenoh SHM operation
+std::optional<size_t> zenoh_shm_message_size_threshold();
 }  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__ZENOH_CONFIG_HPP_
